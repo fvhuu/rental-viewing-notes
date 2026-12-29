@@ -16,8 +16,10 @@ if [ -f "$AJAR" ]; then
   "$JAVAC" -encoding UTF-8 -classpath "$AJAR" -d "$OUT" \
     app/src/com/kevin/rentalnotes/RentalHome.java \
     app/src/com/kevin/rentalnotes/RentalScore.java \
-    tests/RentalScoreTest.java
+    app/src/com/kevin/rentalnotes/AiAdvisor.java \
+    tests/RentalScoreTest.java tests/AiAdvisorTest.java
 else
   echo "android.jar not found; set ANDROID_JAR" >&2; exit 1
 fi
 "$JAVA" -cp "$OUT" RentalScoreTest
+"$JAVA" -cp "$OUT" AiAdvisorTest

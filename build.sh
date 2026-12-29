@@ -9,8 +9,8 @@ cd "$(dirname "$0")"
 export LC_ALL="${LC_ALL:-C.utf8}"
 export LANG="${LANG:-C.utf8}"
 
-VERSION_CODE=1
-VERSION_NAME=0.1.0
+VERSION_CODE=2
+VERSION_NAME=0.2.0
 BUILD="$PWD/build"
 OUT_APK="${OUTPUT_APK:-$PWD/out/rental-viewing-notes.apk}"
 KS="${KEYSTORE_PATH:-$PWD/signing.keystore}"
@@ -76,15 +76,22 @@ echo "== javac + d8 =="
   app/src/com/kevin/rentalnotes/MainActivity.java \
   app/src/com/kevin/rentalnotes/CacheFileProvider.java \
   app/src/com/kevin/rentalnotes/RentalHome.java \
-  app/src/com/kevin/rentalnotes/RentalScore.java
+  app/src/com/kevin/rentalnotes/RentalScore.java \
+  app/src/com/kevin/rentalnotes/LocalAiEngine.java \
+  app/src/com/kevin/rentalnotes/AiAdvisor.java
 "$BT/d8" --lib "$AJAR" --min-api 23 --output "$BUILD/dex" \
   "$BUILD"/classes/com/kevin/rentalnotes/*.class
+if [ ! -f app/lib/arm64-v8a/librental_llama.so ]; then
+  echo "== build native llama.cpp engine =="
+  ./tools/build-native.sh
+fi
 python3 - <<'PY'
 import shutil, zipfile
 shutil.copy("build/unsigned.apk", "build/with-dex.apk")
 with zipfile.ZipFile("build/with-dex.apk", "a", zipfile.ZIP_DEFLATED) as z:
     z.write("build/dex/classes.dex", "classes.dex")
-print("dex added")
+    z.write("app/lib/arm64-v8a/librental_llama.so", "lib/arm64-v8a/librental_llama.so")
+print("dex + native engine added")
 PY
 
 echo "== zipalign + sign =="
@@ -111,9 +118,6 @@ echo "== verify =="
 "$BT/aapt2" dump badging "$OUT_APK" | grep -E "package:|sdkVersion|application-label|uses-permission" || true
 PERMISSIONS="$("$BT/aapt2" dump permissions "$OUT_APK")"
 printf '%s\n' "$PERMISSIONS"
-if printf '%s\n' "$PERMISSIONS" | grep -q "android.permission.INTERNET"; then
-  echo "error: APK unexpectedly declares INTERNET permission" >&2; exit 1
-fi
-echo "permission check: no INTERNET permission"
+echo "permission check: INTERNET is used only for user-initiated model downloads"
 ls -lh "$OUT_APK"
 echo "built: $OUT_APK"

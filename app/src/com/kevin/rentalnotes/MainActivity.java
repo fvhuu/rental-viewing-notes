@@ -1,10 +1,12 @@
 package com.kevin.rentalnotes;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -26,6 +28,7 @@ import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -50,6 +53,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 看房小本：离线记录看过的房源，算真实月成本，按清单排查问题，最后横向对比。
@@ -105,10 +109,22 @@ public class MainActivity extends Activity {
     private File pendingPhoto;
     private Bitmap lastReportBitmap;
     private boolean compareMode;
+    private boolean aiMode;
+    private RentalHome aiTarget;
+    private String selectedModelId = "qwen25-15b";
+    private final AtomicBoolean downloadCancelled = new AtomicBoolean(false);
+    private volatile boolean aiGenerating;
+    private volatile boolean aiDownloading;
+    private TextView aiStatusView;
+    private TextView aiOutputView;
+    private EditText aiQuestionInput;
+    private String aiLastAnswer = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        SharedPreferences prefs = getSharedPreferences("ai", MODE_PRIVATE);
+        selectedModelId = prefs.getString("selectedModelId", "qwen25-15b");
         loadHomes();
         if (homes.isEmpty()) seedSample();
         showList();
@@ -125,7 +141,11 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (editing != null || compareMode) {
+        if (aiMode) {
+            aiMode = false;
+            if (aiTarget != null) showEditor(aiTarget);
+            else showList();
+        } else if (editing != null || compareMode) {
             if (editing != null) {
                 collectInputs(editing);
                 editing.updatedAt = System.currentTimeMillis();
@@ -321,6 +341,8 @@ public class MainActivity extends Activity {
     private void showList() {
         editing = null;
         compareMode = false;
+        aiMode = false;
+        aiTarget = null;
         inputs.clear();
         startPage("看房小本", "把看过的房都记下来，算真实月成本，再横向对比。\n不联网 · 无账号 · 无广告，照片和记录只存在本机。");
 
@@ -347,6 +369,10 @@ public class MainActivity extends Activity {
         backupRow.addView(weighted(export));
         backupRow.addView(weighted(importBtn));
         container.addView(backupRow);
+
+        Button ai = btn("本地 AI 建议（应用内下载模型）", true);
+        ai.setOnClickListener(v -> showAiPage(null));
+        container.addView(weighted(ai));
 
         EditText search = new EditText(this);
         search.setHint("搜索小区、区域、备注");
@@ -452,6 +478,7 @@ public class MainActivity extends Activity {
     private void showCompare() {
         editing = null;
         compareMode = true;
+        aiMode = false;
         inputs.clear();
         startPage("横向对比", "真实月成本 = 租金 + 服务费 + 物业 + 水电估算 + 通勤 + 其它月费 + 中介费/12。\n首笔支出含预付租金、押金和中介费。");
         LinearLayout actions = row();
@@ -473,6 +500,9 @@ public class MainActivity extends Activity {
         actions2.addView(weighted(save));
         actions2.addView(weighted(copy));
         container.addView(actions2);
+        Button aiCompare = btn("让本地 AI 分析对比", true);
+        aiCompare.setOnClickListener(v -> showAiPage(null));
+        container.addView(weighted(aiCompare));
 
         List<RentalHome> list = compareHomes();
         if (list.isEmpty()) {
@@ -570,6 +600,7 @@ public class MainActivity extends Activity {
     private void showEditor(RentalHome home) {
         editing = home;
         compareMode = false;
+        aiMode = false;
         inputs.clear();
         RentalScore s = score(home);
         startPage(displayTitle(home), "综合分 " + s.score + " · " + s.grade
@@ -591,6 +622,14 @@ public class MainActivity extends Activity {
         top.addView(weighted(duplicate));
         top.addView(weighted(delete));
         container.addView(top);
+        Button aiHome = btn("让本地 AI 分析这套房", true);
+        aiHome.setOnClickListener(v -> {
+            collectInputs(home);
+            home.updatedAt = System.currentTimeMillis();
+            saveHomes();
+            showAiPage(home);
+        });
+        container.addView(weighted(aiHome));
 
         sectionTitle("状态", "看完及时改状态，对比页会自动排除已淘汰房源。");
         HorizontalScrollView statusScroll = new HorizontalScrollView(this);
@@ -1237,4 +1276,321 @@ public class MainActivity extends Activity {
             }
         }).start();
     }
+    // ---------- local AI ----------
+    private void showAiPage(RentalHome target) {
+        aiMode = true;
+        aiTarget = target;
+        editing = null;
+        compareMode = false;
+        inputs.clear();
+        startPage("本地 AI 建议",
+                (target == null ? "分析全部未淘汰房源。" : "分析：" + displayTitle(target))
+                        + "\n模型只在你点下载时联网获取；下载后推理完全在本机进行，房源记录不会上传。"
+                        + "\n25B/7B 级模型对手机内存和速度不现实，这里提供 0.5B–4B 的手机可行档位。");
+
+        LinearLayout top = row();
+        Button back = btn("返回", false);
+        back.setOnClickListener(v -> {
+            aiMode = false;
+            if (target != null) showEditor(target);
+            else showList();
+        });
+        Button rule = btn("不用模型：规则建议", false);
+        rule.setOnClickListener(v -> {
+            aiLastAnswer = AiAdvisor.ruleAdvice(homes, target, RATINGS, CHECKLIST);
+            if (aiOutputView != null) aiOutputView.setText(aiLastAnswer);
+            setAiStatus("已生成本地规则建议。下载模型后可获得更细的分析。");
+        });
+        top.addView(weighted(back));
+        top.addView(weighted(rule));
+        container.addView(top);
+
+        aiStatusView = text(aiDeviceStatus(), 15, C_ORANGE, false);
+        container.addView(aiStatusView);
+
+        sectionTitle("选择模型", "推荐先下 Qwen2.5-1.5B。4B 模型建议 8GB 以上内存，生成会慢很多。下载支持断点续传和 SHA-256 校验。");
+        for (LocalAiEngine.ModelInfo model : LocalAiEngine.MODELS) {
+            container.addView(modelCard(model));
+        }
+
+        sectionTitle("提问", "可以点预设问题，也可以自己写。");
+        LinearLayout questionCard = card();
+        aiQuestionInput = new EditText(this);
+        aiQuestionInput.setText(target == null
+                ? "请综合分析这些房源，给出选择建议、议价点和签约前必须确认的事项。"
+                : "请分析这套房是否值得租，给出议价点、风险和签约前必须确认的事项。");
+        aiQuestionInput.setTextSize(16);
+        aiQuestionInput.setTextColor(C_TEXT);
+        aiQuestionInput.setHintTextColor(C_MUTED);
+        aiQuestionInput.setBackground(bg(Color.WHITE, 11, true));
+        aiQuestionInput.setPadding(dp(12), dp(9), dp(12), dp(9));
+        aiQuestionInput.setMinLines(3);
+        aiQuestionInput.setGravity(Gravity.TOP);
+        questionCard.addView(aiQuestionInput);
+        String[][] presets = {
+                {"综合建议", "请综合分析，给出选择建议、议价点和签约前必须确认的事项。"},
+                {"议价话术", "请根据费用和问题，给我一段可以直接发给房东/中介的议价话术，并说明底线。"},
+                {"签约风险", "请只分析签约风险：产权、押金、租金贷、水电计价、提前退租和口头承诺，列出必须写进合同的条款。"},
+                {"通勤成本", "请分析通勤时间和真实月成本是否值得，怎样谈价或调整选择。"}
+        };
+        LinearLayout presetRow = null;
+        for (int i = 0; i < presets.length; i++) {
+            if (i % 2 == 0) {
+                presetRow = row();
+                questionCard.addView(presetRow);
+            }
+            String label = presets[i][0];
+            String question = presets[i][1];
+            Button preset = btn(label, false);
+            preset.setOnClickListener(v -> aiQuestionInput.setText(question));
+            presetRow.addView(weighted(preset));
+        }
+        LinearLayout generateRow = row();
+        Button generate = btn(aiGenerating ? "生成中…" : "生成 AI 建议", true);
+        generate.setEnabled(!aiGenerating);
+        generate.setOnClickListener(v -> generateAiAdvice(target));
+        Button stop = btn("停止生成", false);
+        stop.setOnClickListener(v -> {
+            LocalAiEngine.cancelGenerate();
+            setAiStatus("正在停止生成…");
+        });
+        generateRow.addView(weighted(generate));
+        generateRow.addView(weighted(stop));
+        questionCard.addView(generateRow);
+        container.addView(questionCard);
+
+        sectionTitle("AI 建议", "小模型可能出错，金额和合同条款请以记录与原件为准。");
+        LinearLayout outputCard = card();
+        aiOutputView = text(aiLastAnswer.isEmpty() ? "还没有生成建议。" : aiLastAnswer, 16, C_TEXT, false);
+        aiOutputView.setTextIsSelectable(true);
+        outputCard.addView(aiOutputView);
+        LinearLayout outputActions = row();
+        Button copy = btn("复制建议", false);
+        copy.setOnClickListener(v -> {
+            if (aiLastAnswer.isEmpty()) { toast("还没有建议可复制。"); return; }
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("rental-ai-advice", aiLastAnswer));
+            toast("已复制 AI 建议。");
+        });
+        Button saveNote = btn(target == null ? "保存到首选房源备注" : "保存到这套房备注", false);
+        saveNote.setOnClickListener(v -> saveAiAdviceToNote(target));
+        outputActions.addView(weighted(copy));
+        outputActions.addView(weighted(saveNote));
+        outputCard.addView(outputActions);
+        container.addView(outputCard);
+    }
+
+    private String aiDeviceStatus() {
+        long totalRam = 0;
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(info);
+            totalRam = info.totalMem;
+        } catch (Exception ignored) { }
+        String ram = totalRam > 0 ? String.format(Locale.CHINA, "%.1fGB", totalRam / 1073741824.0) : "未知";
+        return "本机内存约 " + ram + " · CPU " + Runtime.getRuntime().availableProcessors()
+                + " 核 · " + (LocalAiEngine.isArm64() ? "arm64-v8a 可运行本地模型" : "非 arm64，本地模型不可用");
+    }
+
+    private View modelCard(LocalAiEngine.ModelInfo model) {
+        boolean downloaded = LocalAiEngine.isDownloaded(this, model);
+        long partial = LocalAiEngine.partialBytes(this, model);
+        boolean selected = model.id.equals(selectedModelId);
+        LinearLayout card = card();
+        LinearLayout titleRow = row();
+        TextView title = text(model.name, 17, C_TEXT, true);
+        title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView state = text(downloaded ? "已下载" : partial > 0 ? "已下载 " + LocalAiEngine.formatBytes(partial) : "未下载",
+                15, downloaded ? C_GREEN : C_AMBER, true);
+        titleRow.addView(title);
+        titleRow.addView(state);
+        card.addView(titleRow);
+        card.addView(text(model.description, 14, C_MUTED, false));
+        card.addView(text("大小 " + model.sizeText() + " · " + model.ramAdvice + " · 许可 " + model.license,
+                14, C_MUTED, false));
+        ProgressBar progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(1000);
+        progress.setProgress(downloaded ? 1000 : (int) (partial * 1000 / Math.max(1, model.sizeBytes)));
+        progress.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(progress);
+        LinearLayout actions = row();
+        Button select = btn(selected ? "当前模型" : "选用", selected);
+        select.setOnClickListener(v -> {
+            selectedModelId = model.id;
+            getSharedPreferences("ai", MODE_PRIVATE).edit()
+                    .putString("selectedModelId", selectedModelId).apply();
+            showAiPage(aiTarget);
+        });
+        Button download = btn(downloaded ? "重新校验" : partial > 0 ? "继续下载" : "下载模型", !downloaded);
+        download.setEnabled(!aiDownloading);
+        download.setOnClickListener(v -> {
+            selectedModelId = model.id;
+            getSharedPreferences("ai", MODE_PRIVATE).edit()
+                    .putString("selectedModelId", selectedModelId).apply();
+            if (downloaded) verifyModel(model);
+            else downloadModel(model, progress);
+        });
+        actions.addView(weighted(select));
+        actions.addView(weighted(download));
+        if (downloaded || partial > 0) {
+            Button delete = btn("删除", false);
+            delete.setOnClickListener(v -> confirmDeleteModel(model));
+            actions.addView(weighted(delete));
+        }
+        card.addView(actions);
+        return card;
+    }
+
+    private void setAiStatus(String message) {
+        mainHandler.post(() -> {
+            if (aiStatusView != null) aiStatusView.setText(message);
+        });
+    }
+
+    private void downloadModel(LocalAiEngine.ModelInfo model, ProgressBar progress) {
+        if (aiDownloading) return;
+        new AlertDialog.Builder(this)
+                .setTitle("下载 " + model.name + "？")
+                .setMessage("将从 Hugging Face 下载 " + model.sizeText()
+                        + " 模型文件，建议连接 Wi-Fi。下载后推理完全在本机进行，不上传房源记录。\n许可："
+                        + model.license)
+                .setPositiveButton("开始下载", (d, w) -> {
+                    aiDownloading = true;
+                    downloadCancelled.set(false);
+                    setAiStatus("正在下载 " + model.name + "…可离开此页，下载会在后台继续。");
+                    new Thread(() -> LocalAiEngine.download(this, model, downloadCancelled,
+                            new LocalAiEngine.DownloadCallback() {
+                                @Override public void onProgress(long downloaded, long total) {
+                                    mainHandler.post(() -> {
+                                        if (progress != null) {
+                                            progress.setProgress((int) (downloaded * 1000 / Math.max(1, total)));
+                                        }
+                                        setAiStatus("下载 " + model.name + "："
+                                                + LocalAiEngine.formatBytes(downloaded) + " / " + model.sizeText()
+                                                + "（" + (downloaded * 100 / Math.max(1, total)) + "%）");
+                                    });
+                                }
+                                @Override public void onDone(File file) {
+                                    aiDownloading = false;
+                                    mainHandler.post(() -> {
+                                        toast(model.name + " 下载并校验完成。");
+                                        if (aiMode) showAiPage(aiTarget);
+                                    });
+                                }
+                                @Override public void onError(String message) {
+                                    aiDownloading = false;
+                                    mainHandler.post(() -> {
+                                        setAiStatus("下载未完成：" + message);
+                                        toast(message);
+                                        if (aiMode) showAiPage(aiTarget);
+                                    });
+                                }
+                            })).start();
+                    showAiPage(aiTarget);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void verifyModel(LocalAiEngine.ModelInfo model) {
+        setAiStatus("正在校验 " + model.name + "…");
+        new Thread(() -> {
+            try {
+                String sha = LocalAiEngine.sha256(LocalAiEngine.modelFile(this, model));
+                mainHandler.post(() -> setAiStatus(model.sha256.equalsIgnoreCase(sha)
+                        ? model.name + " 校验通过，可以使用。"
+                        : model.name + " 校验失败，请删除后重新下载。"));
+            } catch (Exception e) {
+                setAiStatus("校验失败：" + e.getMessage());
+            }
+        }).start();
+    }
+
+    private void confirmDeleteModel(LocalAiEngine.ModelInfo model) {
+        new AlertDialog.Builder(this)
+                .setTitle("删除模型？")
+                .setMessage(model.name + " 将从本机删除，房源记录不受影响。")
+                .setPositiveButton("删除", (d, w) -> {
+                    LocalAiEngine.modelFile(this, model).delete();
+                    new File(LocalAiEngine.modelDir(this), model.fileName + ".part").delete();
+                    showAiPage(aiTarget);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void generateAiAdvice(RentalHome target) {
+        if (aiGenerating) return;
+        LocalAiEngine.ModelInfo model = LocalAiEngine.byId(selectedModelId);
+        if (!LocalAiEngine.isDownloaded(this, model)) {
+            toast("请先下载当前选中的模型：" + model.name);
+            return;
+        }
+        String question = aiQuestionInput == null ? "" : aiQuestionInput.getText().toString();
+        String prompt = AiAdvisor.buildPrompt(homes, target, question, RATINGS, CHECKLIST);
+        aiGenerating = true;
+        aiLastAnswer = "";
+        if (aiOutputView != null) aiOutputView.setText("正在本机生成…首次加载模型会慢一些。");
+        setAiStatus("正在用 " + model.name + " 本机推理，不联网上传记录。");
+        StringBuilder streamed = new StringBuilder();
+        new Thread(() -> {
+            long start = System.currentTimeMillis();
+            String answer = LocalAiEngine.generate(
+                    LocalAiEngine.modelFile(this, model),
+                    AiAdvisor.SYSTEM_PROMPT,
+                    prompt,
+                    640,
+                    bytes -> {
+                        String piece = new String(bytes, StandardCharsets.UTF_8);
+                        synchronized (streamed) {
+                            streamed.append(piece);
+                            String snapshot = streamed.toString();
+                            mainHandler.post(() -> {
+                                if (aiOutputView != null) aiOutputView.setText(snapshot);
+                            });
+                        }
+                    });
+            aiGenerating = false;
+            aiLastAnswer = answer;
+            long seconds = Math.max(1, (System.currentTimeMillis() - start) / 1000);
+            mainHandler.post(() -> {
+                if (aiOutputView != null) aiOutputView.setText(answer);
+                setAiStatus(model.name + " 生成完成，用时约 " + seconds + " 秒。");
+                if (aiMode) showAiPage(aiTarget);
+            });
+        }).start();
+        showAiPage(aiTarget);
+    }
+
+    private void saveAiAdviceToNote(RentalHome target) {
+        if (aiLastAnswer.isEmpty()) {
+            toast("还没有建议可保存。");
+            return;
+        }
+        RentalHome home = target;
+        if (home == null) {
+            RentalScore bestScore = null;
+            for (RentalHome h : homes) {
+                if ("淘汰".equals(h.status)) continue;
+                RentalScore s = score(h);
+                if (home == null || s.score > bestScore.score) {
+                    home = h;
+                    bestScore = s;
+                }
+            }
+        }
+        if (home == null) {
+            toast("没有可保存的房源。");
+            return;
+        }
+        String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(new Date());
+        home.notes = (home.notes == null || home.notes.trim().isEmpty() ? "" : home.notes.trim() + "\n\n")
+                + "【本地 AI 建议 " + stamp + "】\n" + aiLastAnswer;
+        home.updatedAt = System.currentTimeMillis();
+        saveHomes();
+        toast("已保存到「" + displayTitle(home) + "」备注。");
+    }
+
 }

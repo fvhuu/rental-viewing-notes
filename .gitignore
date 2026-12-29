@@ -11,3 +11,7 @@
 .DS_Store
 .idea/
 *.iml
+/.deps/
+/app/lib/
+*.gguf
+*.gguf.part

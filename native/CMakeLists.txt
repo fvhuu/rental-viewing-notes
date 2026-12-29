@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.22)
+project(rental_llama CXX)
+
+if(NOT DEFINED LLAMA_CPP_DIR)
+    message(FATAL_ERROR "LLAMA_CPP_DIR must point to a llama.cpp checkout")
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
+set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
+# Modern arm64 phones (2019+) benefit greatly from dotprod/fp16 kernels.
+add_compile_options(-march=armv8.2-a+dotprod+fp16)
+
+add_subdirectory(${LLAMA_CPP_DIR} llama-build)
+
+add_library(rental_llama SHARED rental_llama_jni.cpp)
+target_include_directories(rental_llama PRIVATE ${LLAMA_CPP_DIR}/include ${LLAMA_CPP_DIR}/ggml/include)
+target_link_libraries(rental_llama PRIVATE llama log android)
+target_compile_options(rental_llama PRIVATE -O3 -fvisibility=hidden)
